@@ -23,6 +23,12 @@ export class RecallManager {
     this.block = block || null;
   }
 
+  /** Drop cached recall and ledger state for a conversation that ended. */
+  reset(): void {
+    this.block = null;
+    this.ledger?.reset();
+  }
+
   // --- Injection ---
 
   /**

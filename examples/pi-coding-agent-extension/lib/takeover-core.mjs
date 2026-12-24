@@ -1,3 +1,5 @@
+import { latestResetBoundary } from "./reset-boundary.mjs";
+
 export const TAKEOVER_ENTRY_TYPE = "ov-takeover";
 export const OVERVIEW_MARKER = "[OpenViking Session Context]";
 
@@ -67,9 +69,17 @@ function contextRole(entry) {
  * everything after it remain; entries a context edit removed are dropped.
  * `getBranch()` itself still holds the compacted-away prefix and every custom
  * entry, so turn positions must never be counted on it directly.
+ *
+ * omp's `/clear` marker is honored the same way: it keeps the session and the
+ * transcript file, so the branch still holds the cleared conversation, while
+ * the context the model sees starts at the marker. A boundary that pointed into
+ * the dropped prefix would otherwise look present here and be sent to the
+ * provider as though the cleared turns were still there.
  */
 export function projectContextEntries(branch) {
-  const path = (Array.isArray(branch) ? branch : []).filter((entry) => entry && typeof entry === "object");
+  let path = (Array.isArray(branch) ? branch : []).filter((entry) => entry && typeof entry === "object");
+  const reset = latestResetBoundary(path);
+  if (reset.index >= 0) path = path.slice(reset.index + 1);
   let compactionIdx = -1;
   for (let i = path.length - 1; i >= 0; i--) {
     if (path[i].type === "compaction") {
@@ -415,8 +425,17 @@ export class TakeoverCore {
     };
   }
 
+  /**
+   * Adopt the newest persisted takeover state on the branch, from the
+   * conversation after the newest `/clear` marker only. An entry before the
+   * marker describes the cleared conversation — its overview, archive and
+   * pending tokens — and must not be restored onto the one that follows, even
+   * when no zeroed entry was written after the clear (the instance was not
+   * bound when it happened, or an older version handled it).
+   */
   restore(entries) {
-    for (let i = (Array.isArray(entries) ? entries.length : 0) - 1; i >= 0; i--) {
+    const from = latestResetBoundary(entries).index + 1;
+    for (let i = (Array.isArray(entries) ? entries.length : 0) - 1; i >= from; i--) {
       const entry = entries[i];
       const isTakeoverEntry =
         (entry?.type === "custom" && entry.customType === TAKEOVER_ENTRY_TYPE) ||
@@ -472,7 +491,15 @@ export class TakeoverCore {
     const cut = this.locateCut(list, entries);
     if (cut <= 0) {
       if (this.boundaryApplied) {
-        this.log("takeover: covered prefix is not in the active context; sending it in full");
+        // Once, on the transition: trimming stops here until the boundary is
+        // seen again, and the reason decides whether that is expected (the host
+        // dropped the entry from the context) or a mapping problem.
+        const present = entries.some((entry) => entry?.id === this.coveredThroughEntryId);
+        this.log(
+          "takeover: covered prefix is not in the active context; sending it in full" +
+            ` (boundary ${present ? "present in the projection but unmapped to a message" : "absent from the projection"},` +
+            ` ${entries.length} projected entries, ${list.length} messages)`,
+        );
       }
       this.boundaryApplied = false;
       return list;
@@ -1023,6 +1050,45 @@ export class TakeoverCore {
     this.coveredUserTurns = 0;
     this.legacyBoundary = null;
     this.boundaryApplied = false;
+  }
+
+  /**
+   * Drop everything this instance learned about a conversation that no longer
+   * exists (a session switch, or a `/clear`).
+   *
+   * `resetBoundary()` is not enough: `restore()` scans the branch backwards for
+   * the newest takeover entry, so a stale archive overview, pending token
+   * count, or pending archive would be restored onto the new conversation —
+   * and a `/clear` leaves that entry in the same transcript. Persisting the
+   * zeroed state is what makes the reset stick, because it becomes the newest
+   * entry `restore()` finds.
+   *
+   * Call after the sync watermark is zeroed: `persistedState()` reads the live
+   * watermark from `io.getWatermark()`.
+   */
+  resetSession(reason = "session", { persist = true } = {}) {
+    if (!this.enabled) return;
+    this.coveredThroughEntryId = "";
+    this.coveredUserTurns = 0;
+    this.overview = "";
+    this.pendingTokens = 0;
+    this.lastSeenUserTurns = 0;
+    this.syncedEntryCount = 0;
+    this.committing = false;
+    this.archiveUri = "";
+    this.historyUri = "";
+    this.pendingArchive = null;
+    this.captureGap = false;
+    this.legacyBoundary = null;
+    this.boundaryApplied = false;
+    this.lastFailure = "";
+    // Persist only when the shared branch can still hold the old state (a
+    // `/clear`). A session switch starts on a different branch, whose own
+    // persisted entry `restore()` will read; writing zeroes there would
+    // clobber a resumed conversation's boundary.
+    this.lastPersisted = "";
+    if (persist) this.persist();
+    this.log(`takeover: session state reset (${reason}${persist ? "" : ", not persisted"})`);
   }
 
   truncatedOverview() {
