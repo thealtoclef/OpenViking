@@ -1,0 +1,24 @@
+name: Publish pi-openviking
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "CalVer YYYY.M.D; same-day releases use YYYY.M.D-post.N"
+        required: true
+        type: string
+
+jobs:
+  call-npm-release:
+    if: github.repository == 'thealtoclef/OpenViking'
+    permissions:
+      contents: read
+      id-token: write
+    uses: thealtoclef/modular-automations/.github/workflows/npm-release.yaml@main
+    with:
+      runs_on: self-hosted
+      directory: examples/pi-coding-agent-extension
+      stage_script: examples/pi-coding-agent-extension/publish/stage.mjs
+      publish_directory: dist/pi-openviking-stage/pi-openviking
+      package_name: "@thealtoclef/pi-openviking"
+      version: ${{ inputs.version }}
