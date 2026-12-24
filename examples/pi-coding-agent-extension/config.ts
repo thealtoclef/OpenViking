@@ -47,6 +47,8 @@ export interface OVConfig {
   takeoverOverviewBudget: number;
   takeoverOverviewPollMs: number;
   takeoverOverviewPollMax: number;
+  /** Shared knob: exclude spawned sessions (omp subagents) from OpenViking. */
+  skipSubagentSessions: boolean;
   captureToolResults: boolean;
   captureMode: "semantic" | "keyword";
   captureMaxLength: number;

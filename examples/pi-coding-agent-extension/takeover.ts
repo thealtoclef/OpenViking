@@ -127,7 +127,8 @@ async function hasProcessingMessage(sessionId: string): Promise<boolean> {
 
 export function createTakeoverManager(opts: {
   pi: any;
-  client: OVClient;
+  /** The client for the session currently bound; read per request. */
+  client: () => OVClient;
   capture: TakeoverCapture;
   sessionId: () => string | null;
   config: OVConfig;
@@ -136,7 +137,7 @@ export function createTakeoverManager(opts: {
   const { pi, client, capture, config, sessionId } = opts;
   let lastCommitFailure = "";
   const backlog = createSessionDrain({
-    fetchJSON: (path, init, options) => client.fetchJSON(path, init, options),
+    fetchJSON: (path, init, options) => client().fetchJSON(path, init, options),
     sessionId,
     log: (stage, data) => opts.log?.(`${stage} ${JSON.stringify(data)}`),
   });
@@ -153,7 +154,7 @@ export function createTakeoverManager(opts: {
           lastCommitFailure = "no OpenViking session yet";
           return null;
         }
-        const response = await client.commitSessionResponse(
+        const response = await client().commitSessionResponse(
           sid, commitOpts.keepRecentCount, commitOpts.timeoutMs, commitOpts.enableWorkingMemory,
         );
         lastCommitFailure = response.result ? "" : describeCommitError(response.status, response.error);
@@ -163,8 +164,8 @@ export function createTakeoverManager(opts: {
       // Read the Working Memory of the exact archive this commit produced, not
       // the session's newest `/context` overview — the latter can be an older
       // archive this takeover did not create.
-      readArchiveOverview: (archiveUri: string, timeoutMs?: number) => client.readArchiveOverview(archiveUri, timeoutMs),
-      archiveState: (archiveUri: string, timeoutMs?: number) => client.getArchiveState(archiveUri, timeoutMs),
+      readArchiveOverview: (archiveUri: string, timeoutMs?: number) => client().readArchiveOverview(archiveUri, timeoutMs),
+      archiveState: (archiveUri: string, timeoutMs?: number) => client().getArchiveState(archiveUri, timeoutMs),
       captureCount: (branchSlice: any[]) => captureCount(branchSlice, config),
       persistEntry: (customType: string, data: any) => {
         if (typeof pi?.appendEntry === "function") pi.appendEntry(customType, data);

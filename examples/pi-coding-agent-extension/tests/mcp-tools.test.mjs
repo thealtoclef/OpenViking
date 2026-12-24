@@ -76,3 +76,23 @@ test("rejects malformed wire schemas when compiling the catalogue", () => {
     assert.throws(() => register([{ name: "broken", inputSchema: schema }]));
   }
 });
+
+test("execute validates too, for hosts that never call prepareArguments (omp)", async () => {
+  const { definitions, calls } = register();
+  const tool = definitions.get("openviking_find");
+  await assert.rejects(() => tool.execute("call-1", { query: "hello", level: "1" }), /Invalid arguments/);
+  assert.equal(calls.length, 0, "an invalid call never reaches the server");
+});
+
+test("on a host that prepares arguments, execute does not re-judge what pi normalized", async () => {
+  // A required nullable property: the model sends null, prepareArguments
+  // accepts it, and pi may drop the null before execute. A strict re-check
+  // there would reject a call that was valid as written.
+  const { definitions, calls } = register([{ name: "example", inputSchema: {
+    type: "object", required: ["value"], properties: { value: { type: ["string", "null"] } },
+  } }]);
+  const tool = definitions.get("openviking_example");
+  tool.prepareArguments({ value: null });
+  await tool.execute("call-1", {});
+  assert.equal(calls.length, 1);
+});

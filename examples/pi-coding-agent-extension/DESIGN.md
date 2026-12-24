@@ -36,6 +36,10 @@ pi-coding-agent-extension/
 │   ├── mcp-result.mjs        # pi content conversion and output limit
 │   ├── takeover-core.mjs     # the context-takeover state machine
 │   ├── recall-ledger.mjs     # injected recall blocks, keyed by pi entry id
+│   ├── context-message-ids.mjs # pi projection / omp model-branch message → entry id
+│   ├── host-adapter.mjs      # subagent identity check (`ctx.agent.kind`)
+│   ├── reset-boundary.mjs    # omp `/clear` reset_boundary detection
+│   ├── system-prompt.mjs     # string (pi) / array (omp) system-prompt merge
 │   └── uri-guard-adapter.mjs # applies the flow's tool-call decision to pi's events
 ├── shared/       # generated copy of agent-hook-plugin/lib
 ├── scripts/      # live e2e harness
@@ -70,13 +74,13 @@ Injection is two-pass, and that is the interesting part. Historical user message
 
 ### host.mjs and decode.mjs
 
-`host.mjs` is pi's host description for the shared flow: which pi event is which stage, the handler budgets (25 s, 3 s at shutdown), and what a payload says. The flow owns capture, the offline queue, commits (before a compaction and at session end, with `keep_recent_count: 0`; token-threshold and idle commits are the server's, through the auto-commit policy the flow sets on the session), recall, the session opening and the session-history note. State and the per-session lock are files under `~/.openviking/hook-state/pi/`.
+`host.mjs` is the host description for the shared flow: which event is which stage, the handler budgets (25 s, 1.5 s at the shutdown handler so the flow finishes inside omp's 2 s cap and pi's 3 s, and the same 25 s for omp's pre-close handlers), and what a payload says. It also maps omp's `session_before_switch`, `session_before_branch`, `session_before_tree`, `session_clear` and `session_before_shutdown` to the flow's `end` stage; the first three run on their completed event, with the snapshot the pre-event recorded. The flow owns capture, the offline queue, commits (before a compaction and at session end, with `keep_recent_count: 0`; token-threshold and idle commits are the server's, through the auto-commit policy it sets on the session), recall, the session opening and the session-history note. State and the per-session lock are files under `~/.openviking/hook-state/pi/`.
 
-The OV session id is `pi-<pi session id>`. pi has no transcript file: the callbacks pass `getBranch()` in the payload, and `decode.mjs` turns each message entry into one turn keyed by its entry id, so the cursor survives restarts, compaction and branch navigation. A session captured by 0.4.x keeps its progress: the newest `ov-capture` entry for this OV session (or, on an unforked branch, a legacy `ov-takeover.syncedEntryCount`) is read as the cursor until the flow has stored one. Forks have a new session id and start from their own state.
+The OV session id is `pi-<pi session id>` (plus `__<marker-id>` after an omp `/clear`, recovered from the marker on resume as well as from the `session_clear` event). pi has no transcript file: the callbacks pass `getBranch()` in the payload, and `decode.mjs` turns each message entry into one turn keyed by its entry id, so the cursor survives restarts, compaction and branch navigation. `decode.mjs` starts after the newest omp `reset_boundary` entry, so cleared turns are never captured into the post-clear session; a clear's outgoing commit passes the branch before its new marker so the outgoing tail is still captured. A session captured by 0.4.x keeps its progress: the newest `ov-capture` entry for this OV session (or, on an unforked branch, a legacy `ov-takeover.syncedEntryCount`) is read as the cursor until the flow has stored one. Forks have a new session id and their own state; a fork omp creates while the extension runs (`/branch`, `/fork`, `/btw`) gets an `ov-fork` entry naming the newest entry copied from the parent, read as its starting cursor, so the parent's already-captured turns are not captured (and their memories extracted) a second time. A promoted `/btw` exchange, added after the copy, is captured.
 
 ### takeover.ts
 
-A binding, not a mechanism. The state machine lives in `lib/takeover-core.mjs`, which is pure and unit-tested; `takeover.ts` supplies its I/O: branch sync is a flow capture (`turn_end`), flush checks that the offline queue holds nothing of this session (the flow replays the queue at session start), commits are takeover's own `POST /commit` with its `keep_recent_count` and `enable_working_memory`, each archive overview is read directly from `<archive_uri>/.overview.md`, and state is persisted through `pi.appendEntry`. With takeover on, the extension runs the flow with a server token threshold that is never reached, idle commit off and no archive overview, does not run the flow's pre-compact or shutdown commit, and so takeover's commits are the only ones.
+A binding, not a mechanism. The state machine lives in `lib/takeover-core.mjs`, which is pure and unit-tested; `takeover.ts` supplies its I/O: branch sync is a flow capture (`turn_end`), flush checks that the offline queue holds nothing of this session (the flow replays the queue at session start), commits are takeover's own `POST /commit` with its `keep_recent_count` and `enable_working_memory`, each archive overview is read directly from `<archive_uri>/.overview.md`, and state is persisted through `pi.appendEntry`. With takeover on, the extension runs the flow with a server token threshold that is never reached, idle commit off and no archive overview, and never runs a flow commit, so takeover's commits are the only ones: a flow commit (`keep_recent_count: 0`) would archive the recent tail takeover keeps on the server and records in its boundary. Session ends (a switch, branch, `/clear` or omp's pre-close hook) still capture the tail through the flow; `session_shutdown` only persists takeover state, since every turn was captured at `turn_end`.
 
 Context takeover makes OpenViking the authoritative long-term store for a pi session. Pi still keeps recent turns locally; committed history is represented to the model by OpenViking's archive overview through pi's `context` hook.
 
@@ -194,18 +198,26 @@ The entry point. It loads the config, returns immediately when disabled, constru
 
 | Event | Action |
 |---|---|
-| `session_start` | Kick off startup without awaiting it |
-| `before_agent_start` | Await startup, queue the prompt for recall, compose system-prompt additions |
+| `session_start` | Reset on a changed session id, then kick off startup without awaiting it |
+| `session_before_switch` | (omp) Record the outgoing conversation; the switch can still be cancelled |
+| `session_switch` | (omp) Commit the recorded conversation under its own id, then start the new one |
+| `session_before_branch` | (omp) Record the outgoing conversation before a branch/fork/btw (cancellable) |
+| `session_branch` | (omp) Commit the recorded conversation, then start the new branched one |
+| `session_before_tree` | (omp) Record the branch being left (cancellable) |
+| `session_tree` | (omp) Only across a `/clear` marker: commit the branch left, rebind |
+| `session_clear` | (omp) Commit the outgoing conversation before the `/clear` marker and bind the next start to `__<marker>` |
+| `before_agent_start` | Detect an older omp `/clear` marker, await startup, queue the prompt for recall, compose system-prompt additions |
 | `context` | Run the pending recall, apply the takeover transform, inject recall |
 | `tool_call` | Redirect host file tools that were handed a `viking://` URI |
 | `tool_result` | Append a notice to a `bash` result whose command carried a `viking://` URI |
 | `turn_end` | Capture the branch through the flow, feed the token estimate to takeover, update the status line |
 | `session_before_compact` | Takeover compaction, or the flow's pre-compact capture and commit |
 | `session_compact` | The flow's session opening after a compaction (profile, archive overview, session-history note) |
-| `session_shutdown` | Close the MCP bridge, then persist takeover state or run the flow's session end |
+| `session_before_shutdown` | (omp 19.8+) Flush/commit under the normal handler budget before the 2 s teardown hook |
+| `session_shutdown` | Release the marker claim, close the MCP bridge, then commit the final tail (takeover off) or persist takeover state (takeover on) |
 | `agent_end` | Invalidate the recall cache |
 
-**Two guards.** The bypass check runs the shared `isBypassed` against the cwd, so a scratch directory never pollutes long-term memory; the pattern syntax is the shared one, identical across harnesses. There is no health probe: a request that fails is queued or logged by the flow. A bypassed directory never opens the bridge at all: bypass means this directory does not touch OpenViking.
+**Two guards.** The bypass check runs the shared `isBypassed` against the session's own directory (`ctx.cwd` / `getCwd()`), so a scratch directory never pollutes long-term memory and a subagent worktree is judged where it runs; the pattern syntax is the shared one, identical across harnesses. There is no health probe: a request that fails is queued or logged by the flow. A bypassed directory never opens the bridge at all: bypass means this directory does not touch OpenViking. The coexistence marker is refcounted per extension directory, so an omp subagent instance finishing cannot clear the probe its parent still owns.
 
 **Startup is memoized, not awaited.** The startup chain — session derivation, takeover restore, the flow's session start (queue replay, profile), tool registration — costs a couple of seconds against a remote server, and `session_start` does not await it, because that delay would land on every pi launch. `before_agent_start` awaits the same in-flight promise, so the first turn still gets its profile and recall. That is also the only startup path a `pi -c` continuation has: pi does not fire `session_start` for one. The MCP handshake is started first so it runs alongside the session start and takeover recovery, and is joined at the end of the chain; when it failed, a separate branch in `before_agent_start` retries it once per turn until the session has tools. The list is never refreshed after that: pi has no `unregisterTool`, and adding or removing a tool mid-session rewrites the prompt's tool section and invalidates the provider's cached prefix. With the shared `mcpEnabled` key set to `false` there is no bridge at all, and the status line does not report that as a failure — it is what was asked for.
 
@@ -214,6 +226,61 @@ The entry point. It loads the config, returns immediately when disabled, constru
 **Tool guard.** The decision is the flow's `toolCall`, with pi's hint table from `host.mjs`; `lib/uri-guard-adapter.mjs` applies it to pi's events (and fills `session_history`'s `session` in place when the model left it out). The guard watches for a `viking://` URI handed as a path to a host file tool that cannot read one — `read`, `grep`, `find`, `ls`, `write`, `edit` — and blocks the call with the equivalent `openviking_*` invocation spelled out, written to be valid against the server's own schemas. Without it the model burns turns on a file path that does not exist on disk. A grep `pattern` is search text, not a path, so grepping a local tree for `viking://` is not blocked. `edit` is handed only its `path`: pi carries the replacement text in `edits[].oldText/newText`, which are not in the shared guard's content-key allowlist, so the generic sweep would read them as locations and block any edit whose new text merely mentions a `viking://` URI — which fires the moment somebody edits this repository's own docs. `bash` is not blocked either: a URI in a command is as often data (an `ov` argument, an HTTP payload, a search pattern) as a path the model hoped to open. The command runs, and on `tool_result` `noticeVikingUriToolResult` appends a text block to its output that names `openviking_read` / `openviking_search` and tells the model to ignore the notice when the URI was intentional. A tool absent from the hint table is never guarded, which is why the `openviking_*` tools themselves need no allowlist.
 
 **Surface.** The status line reports missing tools, entries added on the last turn, and either takeover coverage against its threshold or the plain commit threshold. `/viking` prints that same state; `/viking commit` runs the flow's session-end capture and commit, or under takeover a commit that also advances the boundary.
+
+### omp (oh-my-pi) adaptations
+
+omp implements the pi extension API with a few differences; the extension probes
+capabilities instead of branching on a product name.
+
+- **No projected context.** omp exposes `getModelBranch()` (shake deltas
+  applied) and `getBranch()`, but not pi's `buildContextEntries()`.
+  `context-message-ids.mjs` recovers entry ids on the model branch by timestamp
+  + content after the newest clear marker, so the recall ledger still replays
+  historical blocks after shake rewrites. Capture and takeover stay on the raw
+  branch so archived messages keep their pre-shake content and entry ids.
+- **Array system prompts.** `before_agent_start` hands an array of parts;
+  `system-prompt.mjs` appends one part instead of string-concatenating it.
+- **In-place conversation changes.** omp's pre-events can be cancelled after
+  every handler ran (another extension's veto, Escape in the tree summary, a
+  refused resume), so `session_before_switch` only records the outgoing
+  branch, directory and stream (and persists takeover state, which is local);
+  `session_switch` commits that snapshot under the old id, resets state and
+  starts the new one. A snapshot no completed event claims is dropped at the
+  next prompt. `session_before_branch`/`session_branch` do the same for `/branch`,
+  `/fork <entry>` and `/btw`, which move to a new session file/id.
+  `session_clear` commits before the new `/clear` marker, then binds the next
+  conversation to `__<marker>`; older builds are detected from
+  `reset_boundary` on the next prompt. `/tree` stays in one session file with
+  stable entry ids, so ordinary navigation commits nothing and needs no
+  rebind; crossing a `/clear` marker commits the outgoing branch on
+  `session_tree` and rebinds to that marker's stream. Entries omp appends to
+  the old session after the pre-event (an aborted turn's tail, flushed `!`
+  rows) are not captured: reading them back would mean parsing omp's session
+  file, and they are almost always empty.
+- **Path-based rules use the session cwd.** Bypass checks, bridge reloads and
+  the flow's configuration use `ctx.cwd` (else `getCwd()`), not the process
+  cwd, so subagents in worktrees, a cross-project `/resume` and a moved session
+  are judged against their own directory. That includes the workspace peer:
+  `loadConfig` pins the directory's peer as `peerId`, so the flow gets a
+  configuration loaded for the session's directory (cached per directory),
+  while extension-level modes (takeover, tools) stay the launch directory's.
+  The bypass check reads that directory configuration's patterns, and
+  takeover's commits, archive reads and backlog drain use a REST client built
+  from it, so takeover commits a session under the same peer and server the
+  flow wrote it to. Sealing stays process-wide on the launch configuration.
+- **Tool mounting.** `tools.ts` sets `loadMode: "essential"` so tools named in
+  the prompt and URI guard stay top-level even when omp's `tools.commands`
+  mounts discoverable tools as bash commands.
+- **Short shutdown budget.** `session_before_shutdown` commits while the normal
+  handler budget applies; `session_shutdown` still attempts the bounded commit
+  (or, under takeover, the state persist) as a fallback for forced closes.
+  Unlike the transition pre-events this one commits immediately: deferring it
+  would leave the commit to the 2 s handler. If the close is then refused, the
+  session carries on after a commit, which the server treats as one more
+  commit boundary.
+- **Subagents.** `ctx.agent.kind === "sub"` is excluded when
+  `skipSubagentSessions` is on; otherwise each spawned session participates as
+  its own OpenViking session.
 
 ## Event flow
 
@@ -225,7 +292,7 @@ The entry point. It loads the config, returns immediately when disabled, constru
 
 **Pre-compact.** Under takeover, pi is handed the OV overview as its compaction summary, or nothing at all if any step failed. Outside takeover, the flow captures and commits so that content pi is about to rewrite is preserved as an archive; `session_compact` then runs the flow's session opening again.
 
-**Shutdown.** Persist takeover state, or run the flow's session end (capture and commit) when takeover is off.
+**Shutdown.** omp runs the flow's session end in `session_before_shutdown` under the normal handler budget (capture and commit; capture only under takeover); forced closes and pi use `session_shutdown`, which commits outside takeover and persists takeover state under it. Its 1.5 s flow budget ends inside omp's 2 s cap (pi allows 3 s), so an unfinished commit is queued rather than cut off.
 
 ## Two decisions worth recording
 

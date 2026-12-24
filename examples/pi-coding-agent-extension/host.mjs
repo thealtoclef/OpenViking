@@ -6,7 +6,7 @@
  */
 
 import { deriveHarnessSessionId } from "./shared/session-model.mjs";
-import { branchCursor, decode } from "./decode.mjs";
+import { branchCursor, clearBoundarySlice, decode } from "./decode.mjs";
 import { normalizeToolName } from "./shared/uri-guard.mjs";
 
 // pi's builtin file tools mapped to the OpenViking MCP tools the bridge
@@ -75,8 +75,8 @@ export const HISTORY_TOOL = "openviking_session_history";
 
 export const ovSessionIdFor = (piSessionId) => deriveHarnessSessionId(SESSION_PREFIX, String(piSessionId));
 
-const hasCompaction = (branch) => branch.some((entry) => entry?.type === "compaction");
-const hasMessages = (branch) => branch.some((entry) => entry?.type === "message");
+const hasCompaction = (branch) => clearBoundarySlice(branch).some((entry) => entry?.type === "compaction");
+const hasMessages = (branch) => clearBoundarySlice(branch).some((entry) => entry?.type === "message");
 
 /** @type {import("./shared/flow/host.d.mts").Host} */
 const pi = {
@@ -91,6 +91,16 @@ const pi = {
     turn_end: "turnEnd",
     session_before_compact: "compactSoon",
     session_shutdown: "end",
+    // omp's end-of-conversation commits. The extension runs the three
+    // cancellable pre-events on their completed event (`session_switch`,
+    // `session_branch`, `session_tree`) with the branch the pre-event
+    // recorded; `session_clear` is the durable `/clear` boundary and
+    // `session_before_shutdown` the refusable close.
+    session_before_switch: "end",
+    session_before_branch: "end",
+    session_before_tree: "end",
+    session_clear: "end",
+    session_before_shutdown: "end",
     // `/viking commit`.
     viking_commit: "end",
     tool_call: "toolCall",
@@ -103,7 +113,15 @@ const pi = {
     context: 25_000,
     turn_end: 25_000,
     session_before_compact: 25_000,
-    session_shutdown: 3_000,
+    session_before_switch: 25_000,
+    session_before_branch: 25_000,
+    session_before_tree: 25_000,
+    session_clear: 25_000,
+    session_before_shutdown: 25_000,
+    // omp abandons a session_shutdown handler after 2 s (pi allows 3 s). The
+    // flow's budget has to end first, so a commit that cannot finish is
+    // queued for the next start instead of being cut off mid-request.
+    session_shutdown: 1_500,
     viking_commit: 25_000,
   },
   facts: {
@@ -119,7 +137,9 @@ const pi = {
       session: sessionId ? ovSessionIdFor(sessionId) : undefined,
       cwd: payload.cwd || undefined,
       prompt: typeof payload.prompt === "string" ? payload.prompt.trim() : "",
-      legacyCursor: sessionId ? branchCursor(branch, ovSessionIdFor(sessionId), Boolean(payload.forked)) : undefined,
+      legacyCursor: sessionId
+        ? branchCursor(branch, ovSessionIdFor(sessionId), Boolean(payload.forked))
+        : undefined,
     };
     if (event === "session_compact") return { ...read, resumed: "compact" };
     if (event === "session_start") {

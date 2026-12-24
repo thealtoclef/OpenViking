@@ -1,8 +1,14 @@
-# OpenViking Context Extension for Pi Coding Agent
+# OpenViking Context Extension for pi and omp (oh-my-pi)
 
 > **Working memory is now opt-in.** Update installed plugins separately from the OV server, then restart the host. Existing explicit settings still take precedence. See the [default-off upgrade guide](../../docs/en/guides/working-memory-default-off.md) for native history, re-enabling WM, and old-conversation handoffs.
 
-OpenViking context for [pi](https://github.com/earendil-works/pi) sessions: automatic recall of memories and skills, session capture and commit, and optional context takeover, powered by [OpenViking](https://github.com/volcengine/OpenViking). Recall happens automatically before every prompt, capture happens after every turn, and, when takeover is turned on (it is off by default), OpenViking can own long-term context by replacing committed history with an archive overview in pi's `context` hook.
+OpenViking context for [pi](https://github.com/earendil-works/pi) and [omp (oh-my-pi)](https://github.com/can1357/oh-my-pi) sessions: automatic recall of memories and skills, session capture and commit, and optional context takeover, powered by [OpenViking](https://github.com/volcengine/OpenViking). Recall happens automatically before every prompt, capture happens after every turn, and, when takeover is turned on (it is off by default), OpenViking can own long-term context by replacing committed history with an archive overview in the host's `context` hook.
+
+**The packaged extension supports omp and pi** through capability probes: pi's
+projected context, omp's model branch and array system prompt, agent identity,
+conversation switches and branches, in-place `/clear`, handler budgets, and
+top-level tool mounting all go through the same code. See [DESIGN.md](./DESIGN.md)
+for the module-by-module design.
 
 > **Requires an OpenViking server with `viking://~` home-alias support.** Recall targets the caller's own context space through `viking://~/memories` and `viking://~/skills`; the uid-less `viking://user/memories` shorthand is rejected by newer servers.
 
@@ -52,6 +58,47 @@ mkdir -p ~/.pi/agent/extensions/openviking
 cp -R examples/pi-coding-agent-extension/. ~/.pi/agent/extensions/openviking/
 npm ci --prefix ~/.pi/agent/extensions/openviking --omit=dev --ignore-scripts
 ```
+
+### 2b. Under omp (oh-my-pi)
+
+Install it one way, not both:
+
+```bash
+omp plugin install @thealtoclef/pi-openviking
+```
+
+or, from a copy on disk, run
+`npm ci --prefix <dir> --omit=dev --ignore-scripts` and list `<dir>` under
+`extensions:` in `~/.omp/agent/config.yml`.
+
+Prefer either of those to copying into `~/.omp/agent/extensions/openviking`.
+That directory loads the extension module but not its `skills/` (omp wires a
+package's `skills/` only for plugins and configured `extensions:` roots, and
+never emits pi's `resources_discover`), so the OpenViking skills that teach the
+tools would be missing. Do not combine the configured root with a copy under
+`~/.omp/agent/extensions/`, which would load the extension twice.
+
+Worth setting once it works:
+
+```yaml
+# ~/.omp/agent/config.yml
+memory:
+  backend: off   # only if another backend is selected: two memory layers
+                 # double the recall instructions, the tools and the prompt cost
+```
+
+- Current omp mounts discoverable extension tools as bash commands when
+  `tools.commands` is `true` (the default). OpenViking registers its tools with
+  `loadMode: "essential"`, so they stay top-level and calls by name from the
+  system prompt and URI guard keep working with no setting change.
+- Current omp's `compaction.methodOrder` includes local methods (`handoff`,
+  `snapcompact`, `spotlight`, `shake`, `smolscan`). Takeover intercepts
+  compaction through `session_before_compact`; if its archive cannot be served
+  in time, omp proceeds with the configured fallback method.
+- Current omp emits `session_clear`, `session_before_shutdown`, and
+  `session_before_branch`/`session_branch`. Older builds only leave the
+  `reset_boundary` entry for `/clear` and use the 2-second `session_shutdown`
+  handler. All paths are handled.
 
 ### 3. Configure (optional)
 
@@ -120,6 +167,16 @@ When `openviking_list` and `openviking_read` are active, the injected overview a
 | `takeoverOverviewPollMs` | `2000`     | Delay between overview reads while answering pi's compaction             |
 | `takeoverOverviewPollMax`| `15`       | Max overview reads for pi's compaction; capped by the 25s handler budget |
 
+### Spawned sessions
+
+| Field                  | Default | Description                                                            |
+|------------------------|---------|------------------------------------------------------------------------|
+| `skipSubagentSessions` | `false` | Keep sessions the host spawns (omp subagents, `/tan` clones) off OpenViking entirely. Env: `OPENVIKING_SKIP_SUBAGENT_SESSIONS` |
+
+By default spawned sessions participate as their own OpenViking sessions, with
+their own profile, recall, capture and tools. With the knob on, they return
+before binding state or publishing the coexistence marker.
+
 ### Session-start context on pi
 
 The profile block is built at session start and added to pi's system prompt on every turn. The model reads a skill's `SKILL.md` with `openviking_read` before following it.
@@ -155,6 +212,9 @@ Not covered, because it reaches the model without passing these events: the syst
 │                                                      │
 │  session_start  before_agent_start  context  turn_end│
 │  session_before_compact  session_shutdown            │
+│  omp: session_before/after_switch,                   │
+│       session_before/after_branch, session_clear,    │
+│       session_before/shutdown                        │
 └────────┬──────────────────┬───────────┬──────────────┘
          │                  │           │
          │  ┌───────────────▼───────────▼────────┐
@@ -178,17 +238,69 @@ When the model calls `openviking_session_history` without `session`, the extensi
 
 ### Event Flow
 
-| Pi Event               | Extension Action                                                                 |
-|------------------------|----------------------------------------------------------------------------------|
-| `session_start`        | Derive OV session → restore takeover state → flow session start (queue replay, profile) |
-| `input`                | With `sealSecrets`: seal the typed text; stop it when sealing fails              |
-| `before_agent_start`   | Idempotent startup for `pi -c` + queue the current prompt for recall; with `sealSecrets`, add the sealing paragraph and the turn's enrollment note |
-| `context`              | Run current-prompt recall after UI rendering, then inject takeover and recall context |
-| `tool_call`            | URI guard, then with `sealSecrets`: put the real values in for references         |
-| `tool_result`          | With `sealSecrets`: seal the result (or withhold it), then the viking:// notice   |
-| `turn_end`             | Flow capture of the branch (sent or queued) → maybe advance boundary              |
+| Event                   | Extension Action                                                                 |
+|-------------------------|----------------------------------------------------------------------------------|
+| `session_start`         | Reset on changed session id → derive OV session → restore takeover state → flow session start (queue replay, profile) |
+| `session_before_switch` | (omp) Record the conversation being left (the switch can still be cancelled)     |
+| `session_switch`        | (omp) Commit the recorded conversation under its own id, then start the new one   |
+| `session_before_branch` | (omp) Record the conversation being left before a branch/fork/btw (cancellable)   |
+| `session_branch`        | (omp) Commit the recorded conversation, then start the new branched one           |
+| `session_before_tree`   | (omp) Record the branch being left (cancellable)                                  |
+| `session_tree`          | (omp) Only when the move crosses a `/clear` marker: commit the branch left, rebind |
+| `session_clear`         | (omp) Commit the conversation before the `/clear` marker, then bind the next start to `__<marker>` |
+| `input`                 | With `sealSecrets`: seal the typed text; stop it when sealing fails              |
+| `before_agent_start`    | Idempotent startup for `pi -c` + older-omp `/clear` detection + queue the current prompt for recall; with `sealSecrets`, add the sealing paragraph and the turn's enrollment note |
+| `context`               | Run current-prompt recall after UI rendering, then inject takeover and recall context |
+| `tool_call`             | URI guard, then with `sealSecrets`: put the real values in for references         |
+| `tool_result`           | With `sealSecrets`: seal the result (or withhold it), then the viking:// notice   |
+| `turn_end`              | Flow capture of the branch (sent or queued) → maybe advance boundary              |
 | `session_before_compact`| Takeover mode returns OV overview as pi compaction summary; otherwise the flow captures and commits |
-| `session_shutdown`     | Persist takeover state, or the flow's final capture and commit                   |
+| `session_before_shutdown`| (omp 19.8+) Commit while the normal 30s handler budget is available               |
+| `session_shutdown`      | Release the marker claim, close the bridge; commit under the short shutdown budget (takeover off) or persist takeover state (takeover on) |
+
+### Conversation boundaries and omp
+
+A host has three ways to start a conversation that is not the previous one.
+
+**A different session** (`/new`, `/resume`, full `/fork`). omp reuses the
+extension runner and mutates its SessionManager in place, emitting
+`session_before_switch` then `session_switch`. The pre-event can still be
+cancelled after every handler ran, so the extension only records the
+conversation there; on `session_switch` it commits it under its own id and
+rebinds. Hosts that rebuild the runtime instead (pi)
+re-emit `session_start` with a changed id, caught by the same reset.
+
+**A branched conversation** (`/branch`, `/fork <entry>`, `/btw`). omp moves the
+live session to a new session file/id and emits `session_before_branch` then
+`session_branch`; the extension records the old conversation on the first,
+then commits it and binds the new one on the second. The new session starts
+capturing after the entries it copied from the parent (an `ov-fork` entry marks
+the spot), so the parent's turns are not extracted twice. `/tree` navigation stays in the same session
+file with the same entry ids, so the flow cursor, recall ledger, and takeover
+boundary remain valid and nothing is committed; only crossing a `/clear` marker
+commits the branch left and rebinds to that marker's stream.
+
+**A cleared conversation** (`/clear`). The session id and branch survive, with a
+`reset_boundary` entry appended. Current omp emits `session_clear`; older builds
+are detected from the marker on the next `before_agent_start`. The extension
+commits the outgoing conversation before the marker, then binds the post-clear
+context to `pi-<session-id>__<marker-id>`, its own OpenViking memory stream. A
+resume reuses that marker suffix so the stream survives a restart. Decoding
+starts after the marker, so cleared turns are not re-captured. Reset also drops
+the takeover boundary, sync watermark and flow cursor together; the takeover
+reset persists a zeroed state entry, and a restore never reads state from
+before the newest marker, so the old conversation cannot be revived. The
+recall ledger stays keyed by the host session id: its keys are entry ids, which
+a clear does not reuse.
+
+### Shutdown
+
+Every completed turn is captured by `turn_end`, but the archive needs a commit.
+omp 19.8+ provides `session_before_shutdown` with the normal handler budget, so
+the extension commits there; forced closes (and older omp) use the 2s
+`session_shutdown` handler. A commit that misses the shutdown budget is queued
+for replay at the next start, so the short budget costs a delayed archive, never
+a lost one.
 
 ### Recall: Synchronous, Not Stale
 
@@ -286,6 +398,11 @@ pi-coding-agent-extension/
 ├── lib/takeover-core.mjs # Pure context-takeover state machine
 ├── lib/recall-ledger.mjs # Injected recall blocks, replayed to keep prompt caches warm
 ├── lib/seal-adapter.mjs # Secret sealing on input, tool_call and tool_result (shared/seal-core.mjs)
+├── lib/context-message-ids.mjs # pi projection / omp model-branch user-message → entry-id map
+├── lib/host-adapter.mjs # Subagent identity check (`ctx.agent.kind`)
+├── lib/reset-boundary.mjs # omp `/clear` marker detection
+├── lib/system-prompt.mjs # String (pi) / array (omp) system-prompt merge
+├── publish/             # npm overlay for @thealtoclef/pi-openviking
 ├── index.ts             # Extension entry point (event handlers + /viking command)
 ├── scripts/ov-memory-doctor.mjs # Client-side doctor (install, config, connection)
 ├── skills/              # generated by memory-plugin-shared/sync.mjs
@@ -308,6 +425,10 @@ node ~/.pi/agent/extensions/openviking/scripts/ov-memory-doctor.mjs
 |-----------------------------------------|------------------------------------------------------|-------------------------------------------------------------|
 | Extension not loading                   | `enabled: false` in `ovcli.conf`'s `plugin` section  | Set `"enabled": true`                                       |
 | No recall on first prompt               | OpenViking server not running or wrong URL           | `curl http://localhost:1933/health`                         |
+| OpenViking tools not callable under omp | Older omp ignores explicit `loadMode: "essential"` | Set `tools.commands: false` in `~/.omp/agent/config.yml` (current omp keeps essential tools top-level) |
+| `/viking` says "not started" after late install | The extension was loaded after `session_start` | The command now starts the session lazily; run `/viking` once |
+| `/clear` did not split the memory stream | Older omp emits no `session_clear` event | Detected from the `reset_boundary` marker on the next prompt; update omp if markers are absent |
+| Branch/fork reused the old session | Old omp lacks `session_before_branch`/`session_branch` | Update omp; `/tree` stays in the same session/entry-id space by design |
 | Tools not showing after `pi -c` resume  | Known pi issue (tools not re-registered on resume)   | Workaround built in — tools register in `before_agent_start`|
 | Extension crashes on load               | Wrong OV server URL or network issue                 | Check `logLevel` and server accessibility                   |
 | No memories extracted                   | Wrong embedding/extraction model in OV config        | Check OV's `embedding` / `vlm` configuration                |

@@ -6,6 +6,7 @@
 
 import { buildCaptureMessage, collectToolNamesByIdFromEntries, normalizeCaptureRole } from "./shared/capture-utils.mjs";
 import { resumeTurns, turnKey } from "./shared/flow/turns.mjs";
+import { latestResetBoundary } from "./lib/reset-boundary.mjs";
 
 function entryMessage(entry) {
   if (!entry || typeof entry !== "object") return null;
@@ -47,10 +48,23 @@ function fromEntryCursor(branch, lastEntryId, turns) {
   return { lastTurnId: captured.at(-1)?.turnId ?? null, capturedTurnIds: captured.map(turnKey) };
 }
 
+/**
+ * The active conversation on a branch: after the newest omp `/clear` marker,
+ * where present. omp keeps the cleared transcript on disk and in `getBranch()`
+ * while the model context starts after the marker (session-context.ts), so
+ * turns before it belong to the previous OpenViking session and must never be
+ * captured into the post-clear one.
+ */
+export function clearBoundarySlice(branch) {
+  const entries = Array.isArray(branch) ? branch : [];
+  const reset = latestResetBoundary(entries);
+  return reset.index >= 0 ? entries.slice(reset.index + 1) : entries;
+}
+
 /** @param {import("./shared/flow/host.d.mts").DecodeInput} input */
 export function decode({ cursor, payload = {} }) {
   const branch = Array.isArray(payload.branch) ? payload.branch : [];
-  const all = branchTurns(branch);
+  const all = branchTurns(clearBoundarySlice(branch));
   const start = typeof cursor?.lastEntryId === "string" ? fromEntryCursor(branch, cursor.lastEntryId, all) : cursor;
   return resumeTurns(all, start && "capturedTurnIds" in start ? start : {});
 }
@@ -66,22 +80,29 @@ export function captureCount(branchSlice, cfg = {}) {
 }
 
 /**
- * The cursor an earlier version left on the branch: its newest `ov-capture`
- * entry for this OpenViking session, or, on a branch that is not a fork, the
- * offset a published takeover checkpoint (`ov-takeover`) recorded.
+ * The cursor a branch carries before the flow has stored one: the newest
+ * `ov-fork` entry (where a fork's own turns begin) or `ov-capture` entry (an
+ * earlier version's progress) for this OpenViking session, or, on a branch
+ * that is not a fork, the offset a published takeover checkpoint
+ * (`ov-takeover`) recorded.
+ *
+ * Takes the whole branch: a takeover checkpoint's `syncedEntryCount` is a
+ * position on it. Only checkpoints after the newest `/clear` marker count;
+ * earlier ones belong to the cleared conversation.
  */
 export function branchCursor(branch, ovSessionId, forked = false) {
   const entries = Array.isArray(branch) ? branch : [];
+  const from = latestResetBoundary(entries).index + 1;
   for (let i = entries.length - 1; i >= 0; i--) {
     const entry = entries[i];
-    if (entry?.type !== "custom" || entry.customType !== "ov-capture") continue;
+    if (entry?.type !== "custom" || (entry.customType !== "ov-capture" && entry.customType !== "ov-fork")) continue;
     const id = entry.data?.lastEntryId;
     if (entry.data?.sessionId !== ovSessionId || typeof id !== "string" || !id) continue;
     const anchor = entries.findIndex((item) => item?.id === id);
     if (anchor >= 0 && anchor < i) return { lastEntryId: id };
   }
   if (forked) return undefined;
-  for (let i = entries.length - 1; i >= 0; i--) {
+  for (let i = entries.length - 1; i >= from; i--) {
     const entry = entries[i];
     if (entry?.type !== "custom" || entry.customType !== "ov-takeover") continue;
     const count = entry.data?.syncedEntryCount;

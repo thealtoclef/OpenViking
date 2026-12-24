@@ -21,6 +21,11 @@ import { RecallManager } from "./recall.js";
 import { RecallLedger } from "./lib/recall-ledger.mjs";
 import { isBypassed } from "./shared/session-model.mjs";
 import { guardVikingUriToolCall, noticeVikingUriToolResult } from "./lib/uri-guard-adapter.mjs";
+import { appendSystemPrompt } from "./lib/system-prompt.mjs";
+import { resolveContextMessageIds } from "./lib/context-message-ids.mjs";
+import { isSubagent } from "./lib/host-adapter.mjs";
+import { latestResetBoundary } from "./lib/reset-boundary.mjs";
+import type { TakeoverMessage } from "./lib/takeover-core.mjs";
 import { createMcpBridge, DEFAULT_HANDSHAKE_BUDGET_MS } from "./lib/mcp-bridge.mjs";
 import { registerMcpTools } from "./tools.js";
 import { createTakeoverManager } from "./takeover.js";
@@ -57,22 +62,70 @@ export default async function (pi: ExtensionAPI) {
   // What the flow is run with. Takeover owns the commits and the context after
   // a compaction when it is on (a 0 threshold turns the server's auto-commit off); without tools the session-history note would
   // name a tool the model does not have.
-  const flowCfg = {
-    ...config,
+  const asFlowCfg = (base: OVConfig) => ({
+    ...base,
+    // Modes are the launch configuration's, so one process never mixes them.
+    takeoverEnabled: config.takeoverEnabled,
     ...(config.takeoverEnabled
       ? { resumeArchiveInject: false, commitTokenThreshold: 0, commitIdleSeconds: 0 }
       : {}),
     ...(mcpEnabled ? {} : { sessionHistoryPointer: false }),
+  });
+  const flowCfg = asFlowCfg(config);
+
+  /**
+   * The flow configuration for a session's own directory.
+   *
+   * `loadConfig` resolves the workspace peer from the directory it is given
+   * and pins it as `peerId`, which the flow then treats as explicit. Loaded
+   * once for the launch directory, it would file every session under that
+   * peer — including an omp `/resume` of another project's session, a session
+   * whose cwd moved, or a subagent working in another repository. Identity and
+   * workspace overrides therefore follow the session's directory; the
+   * extension-level modes (takeover, tools) stay the launch configuration's.
+   */
+  const flowCfgByDir = new Map<string, ReturnType<typeof asFlowCfg>>([[cwd, flowCfg]]);
+  const flowCfgFor = (dir: string) => {
+    let cfg = flowCfgByDir.get(dir);
+    if (!cfg) {
+      try {
+        cfg = asFlowCfg(loadConfig(dir));
+      } catch (error) {
+        logger.logError("config", error);
+        cfg = flowCfg;
+      }
+      flowCfgByDir.set(dir, cfg);
+    }
+    return cfg;
   };
 
   // Installed as an extension rather than a package, so pi does not scan
   // skills/ on its own. The skills teach the MCP tools, so they follow them.
+  // omp never emits this event; it reads a plugin's or configured root's
+  // skills/ directly (see the README's omp install notes).
   if (mcpEnabled) {
     pi.on("resources_discover", async () => ({ skillPaths: [join(EXTENSION_DIR, "skills")] }));
   }
 
   // --- Initialize modules ---
   const client = new OVClient(config);
+  /**
+   * The REST client for a session's own directory: the same endpoint, key and
+   * peer the flow writes that session with. Takeover's commits, archive reads
+   * and backlog drain go through it, so a session filed under another
+   * directory's peer (or server) is committed there too, not under the
+   * launch directory's.
+   */
+  const clientByDir = new Map<string, OVClient>([[cwd, client]]);
+  const clientFor = (dir: string): OVClient => {
+    let dirClient = clientByDir.get(dir);
+    if (!dirClient) {
+      const dirCfg = flowCfgFor(dir);
+      dirClient = dirCfg === flowCfg ? client : new OVClient(dirCfg);
+      clientByDir.set(dir, dirClient);
+    }
+    return dirClient;
+  };
   // The ledger keeps request prefixes byte-stable for provider prompt caches
   // (#4137); it is per pi session and opened once the id is known.
   const recall = new RecallManager(config.recallLedger ? new RecallLedger() : null);
@@ -83,6 +136,8 @@ export default async function (pi: ExtensionAPI) {
 
   // Session state
   let bypassed = false;
+  /** Why this session stands down, for `/viking`; set together with `bypassed`. */
+  let bypassReason = "";
   let piSessionId = "";
   let ovSessionId: string | null = null;
   let opening = "";
@@ -97,24 +152,219 @@ export default async function (pi: ExtensionAPI) {
   let startReason = "";
   let started = false;
   let startPromise: Promise<void> | null = null;
+  /**
+   * Bumped whenever the instance drops its conversation. A start chain still
+   * in flight from before the bump belongs to a conversation that is gone, so
+   * it must not settle `started`, `opening` or the owner over the next one.
+   */
+  let startEpoch = 0;
   let watermark = 0;
   let dropped = 0;
+  /** Host session this instance's state belongs to, from the moment a start begins; null when unbound. */
+  let sessionOwnerId: string | null = null;
+  /**
+   * Session-id suffix for the post-`/clear` conversation: the id of the newest
+   * `reset_boundary` on the active branch, "" before any clear. While the
+   * instance is bound this always equals that marker, which is what
+   * `followClearMarker` checks.
+   */
+  let clearGeneration = "";
+
+  /**
+   * The host-side id of the stream the instance is bound to: the host session,
+   * plus the newest `/clear` marker after one. Both the flow (which derives
+   * `pi-<id>` from it) and the status line use this one spelling. The suffix
+   * is normalized the way `deriveHarnessSessionId` normalizes its suffix, so a
+   * marker id cannot put a `:` or `/` into a session id or a state file name.
+   */
+  const streamId = (): string =>
+    clearGeneration ? `${piSessionId}__${clearGeneration.replace(/[^A-Za-z0-9._-]/g, "-")}` : piSessionId;
+  /**
+   * The directory this instance currently answers for.
+   *
+   * `process.cwd()` is the host process's, which is the parent's even while a
+   * subagent runs in a worktree or another directory. Peer identity derives
+   * from the repository's git origin, which a worktree shares, but workspace
+   * overrides and bypass patterns are path-based and must see the session's own
+   * directory.
+   */
+  let hostCwd = process.cwd();
+  /**
+   * omp re-invokes the factory for every subagent, so several instances can
+   * exist in one process. The experimental fork's coexistence probe is owned
+   * by the directory and removed only when its last instance shuts down.
+   */
+  const markerHost = globalThis as unknown as {
+    __OPENVIKING_PI_EXTENSION__?: { dir: string };
+    __OPENVIKING_PI_INSTANCE_COUNTS__?: Map<string, number>;
+  };
+  const instanceCounts = (markerHost.__OPENVIKING_PI_INSTANCE_COUNTS__ ??= new Map<string, number>());
+  let markerClaimed = false;
+
+  /**
+   * Drop the conversation this instance was tracking.
+   *
+   * Order matters: the flow state is selected by the composite session id, so
+   * clearing the generation is enough to give the next conversation its own
+   * cursor, lock and pending queue; the takeover state is persisted zeroed so
+   * a later restore cannot revive the old conversation's boundary.
+   */
+  const resetSessionState = (reason: string, persistTakeover = true): void => {
+    started = false;
+    startEpoch++;
+    startPromise = null;
+    bypassed = false;
+    bypassReason = "";
+    opening = "";
+    compactedInRun = false;
+    pendingPrompt = null;
+    startReason = "";
+    watermark = 0;
+    dropped = 0;
+    recall.reset();
+    takeover.resetSession(reason, { persist: persistTakeover });
+    sessionOwnerId = null;
+    piSessionId = "";
+    ovSessionId = null;
+    clearGeneration = "";
+  };
+
+  /**
+   * Settle the conversation being left behind. The outgoing conversation is
+   * still the active one in this instance, so its id, ledger and takeover
+   * state are used; a failure is logged and never blocks a switch or quit.
+   *
+   * Outside takeover this is the flow's session end: capture the tail, then
+   * commit with `keep_recent_count: 0`. Under takeover the flow never commits —
+   * takeover's own commits keep a recent tail on the server and track it in
+   * their boundary, and a flow commit would archive that tail behind
+   * takeover's back — so only the capture runs, and takeover persists its
+   * state.
+   */
+  const flushCurrent = async (
+    ctx: any,
+    event: string,
+    branch = branchOf(ctx),
+    { persistTakeover = true, cwd: flushCwd = "" }: { persistTakeover?: boolean; cwd?: string } = {},
+  ): Promise<void> => {
+    if (!started || bypassed || closed || !ovSessionId) return;
+    const extra = flushCwd ? { cwd: flushCwd } : {};
+    try {
+      if (config.takeoverEnabled) {
+        if (isCaptureEnabled(config)) await capture(branch, ctx, extra);
+        if (persistTakeover) await takeover.shutdown();
+      } else {
+        await run(ctx, event, { branch, ...extra });
+      }
+    } catch (error) {
+      logger.logError("session_flush", error);
+    }
+  };
+
+  /**
+   * The conversation a cancellable pre-event is about to leave.
+   *
+   * omp's `session_before_switch`, `session_before_branch` and
+   * `session_before_tree` can still be cancelled after every handler ran
+   * (another extension's veto, Escape during the tree summary, a refused
+   * resume). Committing there would close a conversation that carries on, so
+   * the pre-event only records what is being left — the branch, the stream it
+   * belongs to and its directory — and the completed event commits it. A
+   * snapshot nobody completed is dropped at the next prompt.
+   */
+  interface Outgoing {
+    event: string;
+    branch: any[];
+    generation: string;
+    cwd: string;
+  }
+  let outgoing: Outgoing | null = null;
+
+  const holdOutgoing = (ctx: any, event: string): void => {
+    outgoing = started && !bypassed && !closed && ovSessionId
+      ? { event, branch: branchOf(ctx), generation: clearGeneration, cwd: hostCwd }
+      : null;
+  };
+
+  /**
+   * Commit a held conversation; the instance must still be bound to it.
+   * Returns the snapshot so a fork can tell inherited entries from new ones.
+   */
+  const flushOutgoing = async (ctx: any): Promise<Outgoing | null> => {
+    const held = outgoing;
+    outgoing = null;
+    if (!held || held.generation !== clearGeneration) return null;
+    // Takeover state was persisted at the pre-event, onto the branch it
+    // describes; appending now would land on the conversation just entered.
+    await flushCurrent(ctx, held.event, held.branch, { persistTakeover: false, cwd: held.cwd });
+    return held;
+  };
+
+  /**
+   * Mark where a forked conversation's own turns begin.
+   *
+   * `/branch`, `/fork` and `/btw` copy the parent's entries into the new
+   * session with their ids, and the parent's OpenViking session has already
+   * captured and committed them. Without a cursor the new session would send
+   * the whole copied prefix again and extract the same memories twice. The
+   * newest entry that was on the parent's branch is recorded as an `ov-fork`
+   * entry, which `branchCursor` reads as the starting cursor — durably, so a
+   * restart before the first capture still starts there. Entries the host adds
+   * after the copy (a promoted `/btw` exchange) are this session's own and are
+   * captured.
+   */
+  const markForkStart = (ctx: any, parent: Outgoing | null): void => {
+    if (!parent || !started || bypassed || closed || !ovSessionId) return;
+    const inherited = new Set(parent.branch.map((entry) => entry?.id).filter((id) => typeof id === "string"));
+    const branch = branchOf(ctx);
+    let lastEntryId = "";
+    for (const entry of branch) {
+      if (typeof entry?.id === "string" && inherited.has(entry.id)) lastEntryId = entry.id;
+    }
+    if (!lastEntryId) return;
+    try {
+      pi.appendEntry("ov-fork", { sessionId: ovSessionId, lastEntryId });
+    } catch (error) {
+      logger.logError("fork_cursor", error);
+    }
+  };
 
   const branchOf = (ctx: any): any[] =>
     typeof ctx?.sessionManager?.getBranch === "function" ? ctx.sessionManager.getBranch() : [];
 
-  const run = (ctx: any, event: string, extra: Record<string, unknown> = {}, outcome: Outcome = {}) => runStage(
-    host,
-    event,
-    { sessionId: piSessionId || ctx?.sessionManager?.getSessionId?.(), cwd, ...extra },
-    { cfg: flowCfg, outcome },
-  );
+  /**
+   * Run one flow stage for the conversation this instance is bound to.
+   *
+   * `extra.cwd` pins the directory, for a commit of a conversation that was
+   * left for one in another directory; otherwise the session's live directory
+   * is read and remembered.
+   */
+  const run = (ctx: any, event: string, extra: Record<string, unknown> = {}, outcome: Outcome = {}) => {
+    if (typeof extra.cwd !== "string" || !extra.cwd) {
+      const nextCwd = String(ctx?.cwd ?? ctx?.sessionManager?.getCwd?.() ?? "").trim();
+      if (nextCwd) hostCwd = nextCwd;
+    }
+    return runStage(
+      host,
+      event,
+      {
+        sessionId: streamId() || ctx?.sessionManager?.getSessionId?.(),
+        cwd: hostCwd,
+        ...extra,
+      },
+      { cfg: flowCfgFor(typeof extra.cwd === "string" && extra.cwd ? extra.cwd : hostCwd), outcome },
+    );
+  };
 
   /** Capture the branch through the flow, as takeover reads the result. */
-  const capture = async (branch: any[], ctx: any = null): Promise<SyncBranchResult> => {
+  const capture = async (
+    branch: any[],
+    ctx: any = null,
+    extra: Record<string, unknown> = {},
+  ): Promise<SyncBranchResult> => {
     const probe: Probe = {};
     const outcome: Outcome = {};
-    await run(ctx, "turn_end", { branch, probe }, outcome);
+    await run(ctx, "turn_end", { branch, probe, ...extra }, outcome);
     const turns = probe.turns ?? [];
     const result = outcome.capture;
     if (!probe.turns) return { added: 0, tokens: 0, allDelivered: false, queued: 0, permanentFailures: 0 };
@@ -134,7 +384,7 @@ export default async function (pi: ExtensionAPI) {
   };
 
   const takeover = createTakeoverManager({
-    pi, client, config,
+    pi, client: () => clientFor(hostCwd), config,
     capture: { syncBranch: (branch) => capture(branch), watermark: () => watermark, dropped: () => dropped },
     sessionId: () => ovSessionId,
     log: (message: string) => logger.log("takeover", message),
@@ -143,7 +393,7 @@ export default async function (pi: ExtensionAPI) {
   // Re-read credentials before connecting or invoking a tool.
   const bridge = mcpEnabled
     ? createMcpBridge({
-      readConfig: () => buildBridgeProxyConfig(loadConfig(cwd)),
+      readConfig: () => buildBridgeProxyConfig(loadConfig(hostCwd)),
       // No "memory" in the name: every plugin identity is moving to plain
       // `openviking`, and a new identifier starts out on the new spelling.
       clientInfo: { name: "openviking-pi", version: EXTENSION_VERSION },
@@ -218,38 +468,78 @@ export default async function (pi: ExtensionAPI) {
     if (started || closed) return;
     if (startPromise) return startPromise;
 
-    startPromise = (async () => {
-      if (isBypassed(config, { cwd: process.cwd() })) {
+    const epoch = startEpoch;
+    const stale = () => closed || epoch !== startEpoch;
+    const promise: Promise<void> = (async () => {
+      // Answer for this session's own directory from here on. Read before the
+      // bypass check, which is path-based.
+      hostCwd = String(ctx?.cwd ?? ctx?.sessionManager?.getCwd?.() ?? "").trim() || process.cwd();
+      // Claimed up front and on every path, bypasses included, so a host that
+      // re-emits session_start for another conversation — even mid-start — is
+      // noticed and the instance restarts on it.
+      sessionOwnerId = String(ctx?.sessionManager?.getSessionId?.() ?? "") || null;
+
+      // A spawned session is excluded when the shared knob asks for it (default
+      // false, matching every harness that can see subagents). Returning before
+      // any state is bound keeps the subagent off the OpenViking session list
+      // and, more importantly, stops it publishing the coexistence marker the
+      // parent owns.
+      // Settled as a bypass, so every handler stands down and later prompts
+      // do not re-run this startup chain.
+      if (config.skipSubagentSessions && isSubagent(ctx)) {
+        logger.log("subagent", { skipped: true });
         bypassed = true;
+        bypassReason = "skipped in subagent sessions (skipSubagentSessions)";
+        started = true;
+        return;
+      }
+
+      // Bypass check
+      // Judged by the directory's own configuration: its workspace can carry
+      // bypass patterns the launch directory's does not.
+      if (isBypassed(flowCfgFor(hostCwd), { cwd: hostCwd })) {
+        bypassed = true;
+        bypassReason = "bypassed in this directory";
         started = true;
         return;
       }
 
       // What the experimental fork probes to stand down: this extension owns
       // the OpenViking session, with or without tools.
-      (globalThis as any).__OPENVIKING_PI_EXTENSION__ = marker;
+      if (!markerClaimed) {
+        markerClaimed = true;
+        markerHost.__OPENVIKING_PI_EXTENSION__ = marker;
+        instanceCounts.set(EXTENSION_DIR, (instanceCounts.get(EXTENSION_DIR) ?? 0) + 1);
+      }
 
       // Discover tools alongside the session opening; failure leaves the rest working.
       const handshake = bridge ? bridge.connect(DEFAULT_HANDSHAKE_BUDGET_MS) : null;
 
       piSessionId = ctx.sessionManager.getSessionId();
-      ovSessionId = ovSessionIdFor(piSessionId);
+      const branch = branchOf(ctx);
+      // `/clear` keeps the host session id, so carry its durable marker into
+      // the OpenViking id. This keeps a cleared conversation in its own stream
+      // after a restart or resume, where no session_clear event arrives.
+      clearGeneration = latestResetBoundary(branch).id || "";
+      ovSessionId = ovSessionIdFor(streamId());
+      // Keyed by the host session, not the stream: ledger keys are entry ids,
+      // which stay unique across a `/clear`, and ledgers on disk predate the
+      // composite stream id.
       recall.openLedger(piSessionId);
 
-      const branch = branchOf(ctx);
       if (config.takeoverEnabled) takeover.restore(branch);
       const output = await run(ctx, "session_start", {
         branch,
         reason: startReason,
         forked: Boolean(ctx.sessionManager.getHeader?.()?.parentSession),
       });
-      if (closed) return;
+      if (stale()) return;
       opening = output.context || "";
 
       // Join the handshake and publish whatever the server listed (also needed
       // for pi -c continuations, which never fire session_start).
       if (handshake) adoptBridgeTools(ctx, await handshake);
-      if (closed) return;
+      if (stale()) return;
       updateStatus(ctx, 0, ovSessionId, config, takeover.state, toolsReady);
 
       started = true;
@@ -257,15 +547,153 @@ export default async function (pi: ExtensionAPI) {
         ctx.ui.notify(`OpenViking session ${ovSessionId}`, "info");
       }
     })().finally(() => {
-      startPromise = null;
+      // A reset may already have handed the slot to the next conversation's chain.
+      if (startPromise === promise) startPromise = null;
     });
-
-    return startPromise;
+    startPromise = promise;
+    return promise;
   };
+
+  /**
+   * Persist takeover state onto the branch being left. Local and idempotent,
+   * so it is safe in a pre-event that may still be cancelled.
+   */
+  /**
+   * Wait for a start still in flight. A transition handled mid-start would
+   * otherwise read a half-bound instance: nothing to commit for the
+   * conversation being left, and a second chain racing the first.
+   */
+  const joinStart = async (): Promise<void> => {
+    if (startPromise) await startPromise.catch(() => {});
+  };
+
+  const persistTakeoverForLeave = async (): Promise<void> => {
+    if (!config.takeoverEnabled || !started || bypassed || closed) return;
+    try {
+      await takeover.shutdown();
+    } catch (error) {
+      logger.logError("takeover_persist", error);
+    }
+  };
+
+  // --- session_before_switch --- / --- session_switch ---
+  //
+  // omp's `/new`, `/resume` and whole-session `/fork` move to another
+  // conversation on the same extension runner, mutating the SessionManager in
+  // place. The pre-event only records the conversation being left (it can
+  // still be cancelled); session_switch commits it under its own id, then
+  // rebinds. Without the rebind the new conversation is captured into the old
+  // OpenViking session and the old one's boundary, watermark and ledger leak
+  // into it. pi emits neither event: it rebuilds its runtime and re-emits
+  // session_start, handled by the safety net there.
+  pi.on("session_before_switch", async (_event, ctx) => {
+    await joinStart();
+    holdOutgoing(ctx, "session_before_switch");
+    await persistTakeoverForLeave();
+  });
+
+  pi.on("session_switch", async (event, ctx) => {
+    await joinStart();
+    const parent = await flushOutgoing(ctx);
+    resetSessionState("switch", false);
+    startReason = stringField(event, "reason");
+    await start(ctx);
+    // A whole-session `/fork` copies the parent's file; `/new` and `/resume`
+    // inherit nothing.
+    if (startReason === "fork") markForkStart(ctx, parent);
+  });
+
+  // --- session_before_branch --- / --- session_branch ---
+  //
+  // omp's `/branch`, `/fork <entry>` and `/btw` move the live session onto a
+  // new session file with a new id. Same split as a switch: record at the
+  // pre-event, commit the old session and bind the new one once the branch
+  // exists, before its first turn.
+  pi.on("session_before_branch", async (_event, ctx) => {
+    await joinStart();
+    holdOutgoing(ctx, "session_before_branch");
+    await persistTakeoverForLeave();
+  });
+
+  pi.on("session_branch", async (event, ctx) => {
+    await joinStart();
+    const parent = await flushOutgoing(ctx);
+    resetSessionState("branch", false);
+    startReason = stringField(event, "reason");
+    await start(ctx);
+    markForkStart(ctx, parent);
+  });
+
+  // --- session_before_tree --- / --- session_tree ---
+  //
+  // `/tree` stays in the same session file and keeps entry ids, so ordinary
+  // navigation keeps the current OpenViking stream and commits nothing. Only a
+  // move onto the other side of a `/clear` marker changes the stream the
+  // active branch belongs to: then the branch being left is committed into its
+  // own stream and the instance rebinds to the destination's. Takeover state
+  // is not persisted here, because an entry appended now would land on the
+  // destination branch and be restored as its state.
+  pi.on("session_before_tree", async (_event, ctx) => {
+    await joinStart();
+    holdOutgoing(ctx, "session_before_tree");
+  });
+
+  pi.on("session_tree", async (_event, ctx) => {
+    await joinStart();
+    const nextGeneration = latestResetBoundary(branchOf(ctx)).id || "";
+    if (nextGeneration === clearGeneration) {
+      outgoing = null;
+      return;
+    }
+    await flushOutgoing(ctx);
+    resetSessionState("tree", false);
+    // start() binds to the destination's marker.
+    await start(ctx);
+  });
+
+  /**
+   * Move to the stream of the newest `/clear` marker, when the instance is
+   * bound to an older one.
+   *
+   * `/clear` keeps the session id and the transcript and appends a
+   * `reset_boundary`. The conversation before the new marker is committed into
+   * the stream it belongs to — the slice before the marker, because decode
+   * starts after the newest marker and would otherwise drop the outgoing tail —
+   * and the next start binds to `<session>__<marker>`. A no-op while unbound
+   * (start() derives the generation itself) or already on the newest marker.
+   */
+  const followClearMarker = async (ctx: any): Promise<void> => {
+    if (!started || bypassed || closed || !ovSessionId) return;
+    const branch = branchOf(ctx);
+    const boundary = latestResetBoundary(branch);
+    const generation = boundary.id || "";
+    if (generation === clearGeneration) return;
+    if (boundary.index >= 0) await flushCurrent(ctx, "session_clear", branch.slice(0, boundary.index));
+    // The next start binds to the new marker's stream.
+    resetSessionState("clear");
+  };
+
+  // --- session_clear ---
+  //
+  // omp emits this after an in-place `/clear` appended its marker, while the
+  // conversation being cleared is still this instance's. A start still in
+  // flight (a `/clear` right after launch) is joined first, so the commit and
+  // the rebind see the binding it produces.
+  pi.on("session_clear", async (_event, ctx) => {
+    await joinStart();
+    await followClearMarker(ctx);
+  });
 
   // --- session_start ---
   pi.on("session_start", async (event, ctx) => {
-    startReason = String((event as any)?.reason || "");
+    // A host that rebuilds its runtime per conversation re-emits this event
+    // instead of session_switch. A changed id means the state in flight belongs
+    // to a conversation that is no longer current, so drop it before starting.
+    const sessionId = String(ctx?.sessionManager?.getSessionId?.() ?? "");
+    if (sessionOwnerId && sessionId && sessionOwnerId !== sessionId) {
+      resetSessionState("session_start", false);
+    }
+    startReason = stringField(event, "reason");
     // Fire-and-forget: blocking session_start on the session opening delays
     // every pi startup. start() is memoized via startPromise, so
     // before_agent_start awaits the same in-flight chain before the first
@@ -287,6 +715,12 @@ export default async function (pi: ExtensionAPI) {
     const wasStarted = started;
     // From here on the note rides in this run's system prompt.
     compactedInRun = false;
+    // A transition held by a pre-event that never completed was cancelled.
+    outgoing = null;
+
+    // Safety net for a `/clear` no session_clear reported: omp builds before
+    // the event, or a handler that failed. Idempotent after session_clear.
+    await followClearMarker(ctx);
 
     // session_start doesn't fire for pi -c continuations.
     await start(ctx);
@@ -306,12 +740,13 @@ export default async function (pi: ExtensionAPI) {
     // A summary that finished since the last turn — or in the last `pi -p`
     // process — trims this prompt's request already.
     if (config.takeoverEnabled) {
-      await takeover.resumePending(() => ctx.sessionManager.getBranch(), { deadline });
+      await takeover.resumePending(() => branchOf(ctx), { deadline });
     }
 
     // Recalled in the context hook: pi renders the user message before it, so
-    // recall latency does not delay the message appearing.
-    pendingPrompt = event.messageType === "custom" ? null : event.prompt;
+    // recall latency does not delay the message appearing. omp's `revive`
+    // wake has an empty prompt and no user work.
+    pendingPrompt = event.messageType === "custom" || stringField(event, "reason") === "revive" ? null : event.prompt;
     // An idle custom message has no user query and must not reuse fresh
     // recall from the previous run on that run's last user message.
     recall.invalidate();
@@ -329,7 +764,7 @@ export default async function (pi: ExtensionAPI) {
     if (!additions) return;
 
     return {
-      systemPrompt: event.systemPrompt + "\n\n" + additions,
+      systemPrompt: appendSystemPrompt(event.systemPrompt, additions),
     };
   });
 
@@ -353,30 +788,17 @@ export default async function (pi: ExtensionAPI) {
       recall.setBlock(output.context || null);
     }
 
-    // The entry IDs are an optional optimization for replaying the recall
-    // ledger. Compatible hosts may omit buildContextEntries(), so fail closed
-    // to nullable IDs rather than guessing from another SessionManager API.
+    // The entry IDs let the recall ledger replay an injected block onto the
+    // historical message it was sent with, keeping the provider prompt-prefix
+    // cache stable. The mapping differs per host (projected context on pi, raw
+    // branch on omp), so it lives in one helper.
     const sessionManager = ctx.sessionManager;
-    const entries = typeof sessionManager?.buildContextEntries === "function"
-      ? sessionManager.buildContextEntries()
-      : [];
-    const userEntryIds = entries
-      .filter((entry: any) => entry?.type === "message" && entry.message?.role === "user")
-      .map((entry: any): string | undefined => typeof entry.id === "string" ? entry.id : undefined);
-    const messageIds = new WeakMap<object, string>();
-    let userIndex = 0;
-    for (const message of event.messages as any[]) {
-      if (message?.role !== "user") continue;
-      const entryId = userEntryIds[userIndex++];
-      if (entryId && typeof message === "object") {
-        messageIds.set(message, entryId);
-      }
-    }
+    const messageIds = resolveContextMessageIds(event.messages, sessionManager);
 
     // Takeover's boundary is a branch entry id; it maps it onto these messages
     // through pi's context projection of the branch.
     const afterTakeover = config.takeoverEnabled
-      ? takeover.transformContext(event.messages as any, branchOf(ctx))
+      ? takeover.transformContext(event.messages as TakeoverMessage[], branchOf(ctx))
       : event.messages;
     const messages = recall.injectRecall(
       afterTakeover,
@@ -423,7 +845,7 @@ export default async function (pi: ExtensionAPI) {
     if ((result.permanentFailures ?? 0) > 0) takeover.recordCaptureGap();
     // The branch is what the boundary is frozen against and re-confirmed on, so
     // takeover needs it, not just the token delta.
-    await takeover.onTurnSynced(result.tokens, () => ctx.sessionManager.getBranch(), { deadline });
+    await takeover.onTurnSynced(result.tokens, () => branchOf(ctx), { deadline });
     updateStatus(ctx, result.added, ovSessionId, config, takeover.state, toolsReady);
   });
 
@@ -440,7 +862,7 @@ export default async function (pi: ExtensionAPI) {
         firstKeptEntryId: prep.firstKeptEntryId,
         tokensBefore: prep.tokensBefore ?? 0,
         signal: (event as any)?.signal,
-      }, () => ctx.sessionManager.getBranch(), { deadline });
+      }, () => branchOf(ctx), { deadline });
     }
 
     await run(ctx, "session_before_compact", { branch: branchOf(ctx) });
@@ -454,11 +876,35 @@ export default async function (pi: ExtensionAPI) {
     if (output.context) opening = output.context;
   });
 
+  // --- session_before_shutdown ---
+  // omp's `session_shutdown` handler gets only 2 seconds; this pre-close hook
+  // runs while the session is intact and gets the normal budget, so the final
+  // turns are committed here. Forced closes skip it and fall back to the
+  // bounded commit in session_shutdown below.
+  pi.on("session_before_shutdown", async (_event, ctx) => {
+    if (!started || bypassed || closed || !ovSessionId) return;
+    await flushCurrent(ctx, "session_before_shutdown");
+  });
+
   // --- session_shutdown ---
   pi.on("session_shutdown", async (_event, ctx) => {
     closed = true;
-    if ((globalThis as any).__OPENVIKING_PI_EXTENSION__ === marker) {
-      delete (globalThis as any).__OPENVIKING_PI_EXTENSION__;
+    // Drop this instance's claim on the probe. The last live instance for this
+    // directory removes it — comparing by directory, not by object identity,
+    // because a second instance may have published its own marker since (a
+    // subagent did), and refusing to clear another instance's marker would
+    // leave a stale one behind after every instance is gone.
+    if (markerClaimed) {
+      markerClaimed = false;
+      const remaining = (instanceCounts.get(EXTENSION_DIR) ?? 1) - 1;
+      if (remaining > 0) {
+        instanceCounts.set(EXTENSION_DIR, remaining);
+      } else {
+        instanceCounts.delete(EXTENSION_DIR);
+        if (markerHost.__OPENVIKING_PI_EXTENSION__?.dir === EXTENSION_DIR) {
+          delete markerHost.__OPENVIKING_PI_EXTENSION__;
+        }
+      }
     }
     // Release MCP requests without holding up the final commit.
     if (bridge) {
@@ -471,11 +917,12 @@ export default async function (pi: ExtensionAPI) {
 
     if (!ovSessionId || bypassed) return;
 
+    // Under takeover every turn was captured at turn_end and takeover owns the
+    // commits, so only its state is persisted. Otherwise the flow archives the
+    // conversation; what misses the short budget is queued for the next start.
     if (config.takeoverEnabled) {
       await takeover.shutdown();
     } else {
-      // The host awaits this handler before releasing the terminal; what does
-      // not finish inside the budget is queued and replayed at the next start.
       await run(ctx, "session_shutdown", { branch: branchOf(ctx) });
     }
   });
@@ -492,8 +939,13 @@ export default async function (pi: ExtensionAPI) {
   pi.registerCommand("viking", {
     description: "OpenViking status and manual operations. Use 'commit' to force a sync.",
     handler: async (args, ctx) => {
+      // A host can install the extension into a session that is already
+      // running, so `session_start` was delivered before this extension
+      // existed and will not arrive again. Starting here is what makes
+      // `/viking` usable on that install; start() is memoized.
+      await start(ctx);
       if (!started || bypassed) {
-        ctx.ui.notify(`OpenViking: ${bypassed ? "bypassed in this directory" : "not started"}`, "warning");
+        ctx.ui.notify(`OpenViking: ${bypassed ? bypassReason || "bypassed" : "not started"}`, "warning");
         return;
       }
 
@@ -501,7 +953,7 @@ export default async function (pi: ExtensionAPI) {
         if (config.takeoverEnabled) {
           // Manual commit freezes and confirms the boundary against the current
           // branch, exactly like the automatic path.
-          const ok = await takeover.commitAndAdvance(() => ctx.sessionManager.getBranch());
+          const ok = await takeover.commitAndAdvance(() => branchOf(ctx));
           if (ok) {
             ctx.ui.notify("OpenViking: committed successfully", "info");
           } else if (takeover.state.pendingArchive) {
@@ -552,6 +1004,13 @@ export default async function (pi: ExtensionAPI) {
 // ================================================================
 // Helper Functions
 // ================================================================
+
+/** Read an optional string field from an opaque host event payload. */
+function stringField(value: unknown, key: string): string {
+  if (!value || typeof value !== "object" || !(key in value)) return "";
+  const field = value[key];
+  return typeof field === "string" ? field : "";
+}
 
 /** The session-history note at the end of an opening, without the profile block before it. */
 function historyNote(opening: string): string {

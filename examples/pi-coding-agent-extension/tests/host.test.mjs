@@ -62,6 +62,26 @@ test("the cursor 0.4.x left on the branch is honoured, so an upgraded session is
   assert.equal(pi.read("turn_end", { sessionId: "abc", branch: takeover, forked: true }).legacyCursor, undefined);
 });
 
+test("a takeover checkpoint after a /clear is read against the whole branch", () => {
+  // syncedEntryCount is a position on the whole branch (the capture
+  // watermark), not on the post-clear slice.
+  const pre = [message("p1", { role: "user", content: "before", timestamp: 1 }), { type: "custom", id: "k0", customType: "ov-takeover", data: { syncedEntryCount: 1 } }];
+  const branch = [
+    ...pre,
+    { type: "reset_boundary", id: "r1" },
+    { type: "custom", id: "k1", customType: "ov-takeover", data: { syncedEntryCount: 0 } },
+    message("u1", { role: "user", content: "after", timestamp: 2 }),
+    message("a1", { role: "assistant", content: [{ type: "text", text: "ok" }], timestamp: 3 }),
+    { type: "custom", id: "k2", customType: "ov-takeover", data: { syncedEntryCount: 6 } },
+    message("u2", { role: "user", content: "next", timestamp: 4 }),
+  ];
+  const read = pi.read("turn_end", { sessionId: "abc__r1", branch });
+  assert.deepEqual(read.legacyCursor, { lastEntryId: "a1" });
+  assert.deepEqual(decodeBranch(branch, read.legacyCursor).decoded.turns.map((turn) => turn.turnId), ["u2"]);
+  // Before any post-clear checkpoint, a pre-clear one does not count.
+  assert.equal(pi.read("turn_end", { sessionId: "abc__r1", branch: [...pre, { type: "reset_boundary", id: "r1" }] }).legacyCursor, undefined);
+});
+
 test("read: the OpenViking session id, and what a start says happened to the context", () => {
   assert.equal(pi.read("context", { sessionId: "abc", prompt: " hi " }).session, "pi-abc");
   assert.equal(pi.read("context", { sessionId: "abc", prompt: " hi " }).prompt, "hi");
